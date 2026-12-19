@@ -158,6 +158,15 @@ def test_decide_action_state_machine():
                                 "consent_clicks": helper.MAX_CONSENT_KLICKS,
                                 "consent_age": 30}) == "wait",
           "click budget not limited")
+    # A consent page that never finishes loading must not be operated forever
+    check(helper.decide_action({"url": "https://x", "consent_buttons": 1,
+                                "consent_age": 30,
+                                "consent_seit": helper.CONSENT_GEDULD + 1}) == "wait",
+          "patience on a consent page is not limited")
+    check(helper.decide_action({"url": "https://x", "consent_buttons": 1,
+                                "consent_age": 30,
+                                "consent_seit": helper.CONSENT_GEDULD - 5}) == "consent",
+          "consent page given up too early")
     check(helper.decide_action({"url": "https://idpcvs.peugeot.com/am/XUI/#login/"}) == "wait",
           "intermediate page wrongly counted as an action")
 

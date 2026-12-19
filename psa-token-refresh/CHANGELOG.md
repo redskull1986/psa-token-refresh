@@ -1,3 +1,21 @@
+# 1.8.6 (2026-12-19)
+
+- **The helper keeps trying on a slowly loading consent page.** On 2026-12-19 PSA's
+  login servers were very slow: the first byte of `gigya/OPLoginPage.php` arrived
+  after ~10 s, the full page after 15-35 s. The helper looked for the consent button
+  four times, four seconds apart (16 s), found nothing (`no button detected;
+  visible:` empty) and gave up with exit 3 while the page was still loading.
+  - A fruitless attempt (no button found) no longer counts against the click budget
+    `MAX_CONSENT_KLICKS` - only a real click does. The escalation to the checkbox
+    step therefore also waits until a button was actually pressed.
+  - New upper bound `CONSENT_GEDULD = 90 s` from the moment the consent page was
+    first seen: until then the helper keeps looking for the button, afterwards it
+    gives up as before.
+  - The attempt counter in the log (`consent page: attempt N`) now counts tries
+    instead of clicks.
+  - `run_script` of both browser backends returns the script result, so the flow can
+    tell a click from "no button found".
+
 # 1.8.5 (2026-11-18)
 
 - **A closed evcc log no longer fails the refresh.** `GET /api/system/log` is a

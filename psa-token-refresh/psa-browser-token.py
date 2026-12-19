@@ -166,6 +166,7 @@ def extract_code(url: str, state: str | None = None) -> str | None:
 
 MAX_CONSENT_KLICKS = 4          # click budget on the consent page
 CONSENT_KLICKFRIST = 4.0        # seconds between two clicks
+CONSENT_GEDULD = 90.0           # seconds to keep trying on a slowly loading consent page
 MAX_LOGIN_VERSUCHE = 2          # Gigya and ForgeRock form (same credentials)
 LOGIN_FRIST = 5.0               # seconds between two submit attempts
 
@@ -212,6 +213,8 @@ def decide_action(snapshot: dict) -> str:
             return "wait"                      # budget exhausted - do not click endlessly
         if snapshot.get("consent_age", 99.0) < CONSENT_KLICKFRIST:
             return "wait"                      # just clicked: let the page work
+        if snapshot.get("consent_seit", 0.0) >= CONSENT_GEDULD:
+            return "wait"                      # page never finished loading - give up
         return "consent"
     return "wait"
 
@@ -532,8 +535,8 @@ class BrowserBackend:
         """Run JavaScript in the current page and return its value (None on failure)."""
         raise NotImplementedError
 
-    def run_script(self, script: str, log_line: str, log) -> None:
-        """Run JavaScript as an action and write the result to the action log."""
+    def run_script(self, script: str, log_line: str, log) -> str | None:
+        """Run JavaScript as an action, log the result and return it."""
         raise NotImplementedError
 
     def code(self) -> str | None:
@@ -661,9 +664,10 @@ class PlaywrightBackend(BrowserBackend):
             # here; the caller decides on the next poll.
             return None
 
-    def run_script(self, script: str, log_line: str, log) -> None:
+    def run_script(self, script: str, log_line: str, log) -> str | None:
         result = self.evaluate(script)
         log(f"{log_line}: {result}")
+        return result
 
     def code(self) -> str | None:
         return self._code
@@ -788,8 +792,10 @@ class QtBackend(BrowserBackend):
             time.sleep(0.02)
         return box.get("value")
 
-    def run_script(self, script: str, log_line: str, log) -> None:
-        log(f"{log_line}: {self.evaluate(script)}")
+    def run_script(self, script: str, log_line: str, log) -> str | None:
+        result = self.evaluate(script)
+        log(f"{log_line}: {result}")
+        return result
 
     def code(self) -> str | None:
         return self._code
@@ -881,6 +887,12 @@ def flow_snapshot(state: dict, raw) -> dict:
     snap["consent_clicks"] = state["consent_clicks"]
     snap["consent_age"] = (time.time() - state["consent_last_ts"]
                            if state["consent_last_ts"] else 99.0)
+    if snap.get("consent_page") or snap.get("consent_buttons", 0) > 0:
+        if not state.get("consent_first_ts") or state.get("consent_first_url") != snap.get("url"):
+            state["consent_first_ts"] = time.time()
+            state["consent_first_url"] = snap.get("url")
+    snap["consent_seit"] = (time.time() - state["consent_first_ts"]
+                            if state.get("consent_first_ts") else 0.0)
     snap["login_urls"] = list(state["login_urls"])
     snap["login_age"] = (time.time() - state["login_last_ts"]
                          if state["login_last_ts"] else 99.0)
@@ -925,16 +937,21 @@ def flow_step(backend: BrowserBackend, state: dict, snap: dict, args, log) -> st
                              "pass": json.dumps(args.password)}
         backend.run_script(script2, f"Login {versuch} at {url[:60]}", log)
     elif action == "consent":
-        versuch = state["consent_clicks"] + 1
+        state["consent_tries"] = state.get("consent_tries", 0) + 1
+        versuch = state["consent_tries"]
         wie = next_consent_action(state["consent_clicks"])
-        state["consent_clicked"] = True
-        state["consent_clicks"] = versuch
         state["consent_last_ts"] = time.time()
         template = CHECKBOX_JS if wie == "checkbox_then_button" else CONSENT_JS
         script = template % {"words": json.dumps(list(CONSENT_WORDS)),
                              "klick": KLICK_HELFER_JS}
         print(f"[psa] consent page: attempt {versuch} ({wie})", flush=True)
-        backend.run_script(script, f"Consent {versuch} ({wie}) at {url[:60]}", log)
+        ergebnis = backend.run_script(script, f"Consent {versuch} ({wie}) at {url[:60]}", log)
+        # Only a real click counts against the budget. On a page that is still
+        # loading the script finds no button; burning the attempts for that ended
+        # the run after 16 s while PSA needed 15-35 s to render (run of 2026-12-19).
+        if isinstance(ergebnis, str) and ergebnis.startswith("clicked"):
+            state["consent_clicked"] = True
+            state["consent_clicks"] += 1
     return action
 
 
@@ -981,6 +998,9 @@ def new_attempt_state(args) -> dict:
         "consent_clicked": False,
         "consent_clicks": 0,
         "consent_last_ts": 0.0,
+        "consent_first_ts": 0.0,
+        "consent_first_url": None,
+        "consent_tries": 0,
         "login_urls": [],
         "login_last_ts": 0.0,
         "konsent_ergebnis": [],
@@ -1009,6 +1029,9 @@ def reset_attempt(state: dict) -> None:
         "consent_clicked": False,
         "consent_clicks": 0,
         "consent_last_ts": 0.0,
+        "consent_first_ts": 0.0,
+        "consent_first_url": None,
+        "consent_tries": 0,
         "login_urls": [],
         "login_last_ts": 0.0,
         "konsent_ergebnis": [],

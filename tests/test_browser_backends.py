@@ -75,7 +75,7 @@ class FakeBackend(helper.BrowserBackend):
     name = "fake"
 
     def __init__(self, oauth_state, snaps, code_at_call=None, code=CODE,
-                 name="fake", fail_on=None, fail_with=None):
+                 name="fake", fail_on=None, fail_with=None, script_result=None):
         self.oauth_state = oauth_state
         self.name = name
         self._code = None
@@ -86,6 +86,7 @@ class FakeBackend(helper.BrowserBackend):
         self._code_value = code
         self._fail_on = fail_on
         self._fail_with = fail_with or RuntimeError("engine crashed")
+        self._script_result = script_result
         self.calls = []
         self.pauses = 0
         self.started_url = None
@@ -115,6 +116,9 @@ class FakeBackend(helper.BrowserBackend):
     def run_script(self, script, log_line, log):
         self.calls.append(("run_script", log_line))
         log(f"{log_line}: faked")
+        if self._script_result is not None:
+            return self._script_result
+        return "clicked: fake" if log_line.startswith("Consent") else "faked"
 
     def code(self):
         return self._code
@@ -242,6 +246,27 @@ def test_consent_page_escalates_to_checkboxes():
     check(len(clicks) == 2, f"the consent page should be worked twice, was {len(clicks)}")
     check(clicks[0].startswith("Consent 1 (button)"), clicks[0])
     check(clicks[1].startswith("Consent 2 (checkbox_then_button)"), clicks[1])
+
+
+def test_slow_consent_page_does_not_burn_the_click_budget():
+    """Run of 2026-12-19: PSA needed 15-35 s to render the consent page, the helper
+    found no button and after four fruitless attempts (16 s) gave up. Only a real
+    click counts against MAX_CONSENT_KLICKS now; until the page renders, the helper
+    keeps trying (bounded by CONSENT_GEDULD)."""
+    helper.CONSENT_KLICKFRIST = 0.0          # no waiting inside the test
+    snaps = [CONSENT_PAGE, CONSENT_PAGE, CONSENT_PAGE, CONSENT_PAGE, WAITING_PAGE]
+    backend = FakeBackend("st", snaps, code_at_call=5,
+                          script_result="no consent button found; visible: ")
+    code, _ = run_helper(["-b", "peugeot", "-u", "u", "-p", "p", "--deadline", "30"],
+                         backend, tokens={"access_token": "a"})
+    check(code == 0, f"expected exit 0, got {code}")
+    calls = [c[1] for c in backend.calls
+             if c[0] == "run_script" and c[1].startswith("Consent")]
+    check(len(calls) == 4, f"the consent page should be retried on every poll, was {len(calls)}")
+    check(all("(button)" in c for c in calls),
+          f"escalated to checkboxes without a click: {calls}")
+    check([c.split()[1] for c in calls] == ["1", "2", "3", "4"],
+          f"attempt numbering wrong: {calls}")
 
 
 def test_deadline_writes_diagnosis():
