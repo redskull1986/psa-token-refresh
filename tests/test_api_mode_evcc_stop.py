@@ -193,7 +193,7 @@ class SupHandler(BaseHTTPRequestHandler):
                 {"name": "evcc", "slug": SLUG, "state": SUP["state"]}]}})
         elif self.path.endswith("/info"):
             self._send(200, {"data": {"state": SUP["state"]}})
-        elif self.path.endswith("/logs"):
+        elif "/logs" in self.path:
             self._send(200, STATE["log"])
         else:
             self._send(404, {"error": "unknown path", "path": self.path})

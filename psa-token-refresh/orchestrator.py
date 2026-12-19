@@ -51,7 +51,7 @@ from patch_evcc_yaml import PatchError, patch_evcc_yaml  # noqa: E402
 LOG_PREFIX = "psa-token-refresh"
 # Seconds the login service waits for a running login before answering 409.
 OAUTH_LOCK_WAIT = 20.0
-VERSION_FALLBACK = "1.8.6"        # only used when the image carries no VERSION file
+VERSION_FALLBACK = "1.8.7"        # only used when the image carries no VERSION file
 
 
 def _read_version() -> str:
@@ -608,7 +608,11 @@ class Supervisor:
             slug = self.resolve_slug()
         except RuntimeError:
             return ""
-        status, text = self._call(f"/{self._prefix}/{slug}/logs", timeout=30)
+        # Without `lines` the Supervisor returns only the last ~100 lines (about
+        # 2.5 minutes of evcc debug output). evcc logs the token error only when it
+        # tries to refresh, so the hourly check missed it and reported "no refresh
+        # needed" while evcc showed "token expired" (run of 2026-12-20).
+        status, text = self._call(f"/{self._prefix}/{slug}/logs?lines=4000", timeout=30)
         return text[-limit:] if status == 200 else ""
 
     # -------------------------------------------------------------- messages
@@ -1464,6 +1468,12 @@ class Refresher:
             evcc_log = self.sup.evcc_log()
         if evcc_log and new_token_errors("", evcc_log):
             return "token error detected in the evcc log"
+        # The evcc API log is a live view: if it yields text without the error, the
+        # Supervisor log (container output) may still carry the line.
+        if self.sup.available:
+            sup_log = self.sup.evcc_log()
+            if sup_log and new_token_errors("", sup_log):
+                return "token error detected in the evcc log"
 
         days = float(self.opts.get("proactive_refresh_days") or 0)
         last_success = float(state.get("last_success_ts") or 0)

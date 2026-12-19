@@ -1,3 +1,18 @@
+# 1.8.7 (2026-12-20)
+
+- **"no refresh needed" while evcc says "token expired".** The hourly check read the
+  evcc log through the Supervisor without a line count. That returns only the last
+  ~100 lines - about 2.5 minutes of evcc debug output (measured 2026-12-20). evcc
+  logs the token error only when it tries to refresh (`refreshing token: oauth2:
+  "invalid_grant"` / `creating vehicle failed ... token expired`), a few times right
+  after a start, then it goes quiet. By the next hourly check the lines had scrolled
+  out of the window and the add-on reported "status ok - no refresh needed" while
+  evcc kept its vehicles offline.
+  - `Supervisor.evcc_log()` now asks for `?lines=4000` (~100 minutes of output, covers
+    the whole check interval).
+  - `detect_reason()` also checks the Supervisor log when the evcc API log returned
+    text without the error (the API log is a live view and does not replay history).
+
 # 1.8.6 (2026-12-19)
 
 - **The helper keeps trying on a slowly loading consent page.** On 2026-12-19 PSA's

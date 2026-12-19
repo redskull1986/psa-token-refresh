@@ -68,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, {"data": {"slug": slug, "state": STATE["state"][slug]}})
             return
-        if self.path.startswith("/addons/") and self.path.endswith("/logs"):
+        if self.path.startswith("/addons/") and "/logs" in self.path:
             self._send_text(200, "evcc log line\n")
             return
         self._send(404, {"result": "error", "message": "not found"})
@@ -221,6 +221,8 @@ def test_evcc_log_returns_text():
     reset(apps=[{"name": "evcc", "slug": "evcc", "state": "started"}], states={"evcc": "started"})
     sup = make_sup(evcc_slug="evcc")
     check("evcc log line" in sup.evcc_log(), "log not read")
+    logs = [p for _m, p in STATE["calls"] if "/logs" in p]
+    check(any("lines=" in p for p in logs), f"log read without a line count: {logs}")
 
 
 def test_notify_uses_core_api_and_reports_error():
