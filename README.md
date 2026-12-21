@@ -16,6 +16,12 @@ integration's **Login service URL** at this add-on instead and the login runs on
 hardware: no third-party service, no cold starts, and the account credentials never leave
 your network.
 
+Since **1.8.8** the add-on can also renew the integration's tokens by itself when its
+refresh token is rejected, and since **1.8.9** it notifies you when the account hits the
+Stellantis device limit (`NOK:MAXNBTOOLS`) and re-authenticates both evcc and the
+integration once you confirm. Both keep working side by side with the same car and the
+same credentials.
+
 ## Features
 
 - **Detect** expired PSA tokens in the evcc log (`token expired`, `invalid_grant`,
@@ -35,6 +41,15 @@ your network.
 - **Login service for the HACS integration "Stellantis Vehicles"**: `POST /oauth-code`
   with the same contract as the upstream Render worker, LAN-only, no trigger token
   needed, sharing the browser lock with the scheduled refresh.
+- **Automatic reauth of the integration** (1.8.8): checks that `stellantis_vehicles` is
+  installed, enabled and loaded, watches the HA log for a rejected refresh token and
+  runs the integration's reconfigure flow with the credentials stored here - the browser
+  login stays in the add-on, the tokens stay in the integration. Also on demand via
+  `POST /ha-reauth`.
+- **`NOK:MAXNBTOOLS` helper** (1.8.9): the 20-device limit can only be freed in the brand
+  app. The add-on sends a notification with the steps and, after you confirm with
+  `POST /ha-reauth {"evcc": true}`, renews evcc and the integration automatically.
+  Remote commands (OTP) remain manual - they need the SMS code and PIN.
 - Home Assistant notifications, a dry-run mode and a retry backoff.
 - **Self-tests** that need neither network nor Docker.
 
@@ -157,6 +172,9 @@ evcc_restart_webhook: ""    # only for webhook: URL that restarts evcc
 check_interval_minutes: 60
 proactive_refresh_days: 30
 trigger_token: "…"         # long random value, enables the HTTP interface
+ha_url: "http://127.0.0.1:8123"   # HA API for the integration reauth
+ha_token: "…"              # long-lived token of an HA admin user (enables integration reauth)
+ha_reauth: true            # renew the integration's tokens automatically
 notify: true
 dry_run: true              # <<< for the first test
 ```
@@ -189,6 +207,9 @@ The most important options:
 | `browser_backend` | engine that performs the login: `auto` (default; Playwright, otherwise Qt, one fail-over), `playwright` or `qt` (amd64 only) |
 | `trigger_token` | password for the HTTP interface, empty = `/refresh`, `/status`, `/dump` disabled |
 | `oauth_service` | `true` (default) = `POST /oauth-code` login service for the HA integration, LAN only |
+| `ha_url` | Home Assistant URL used to check/renew the integration, default `http://127.0.0.1:8123` |
+| `ha_token` | long-lived access token of an HA admin user; enables checking and renewing the integration "Stellantis Vehicles" (empty = off) |
+| `ha_reauth` | `true` (default) = renew the integration's tokens automatically when HA logs `OAuth refresh token rejected` (and notify on `NOK:MAXNBTOOLS`) |
 | `dry_run` | do everything, but do not change evcc (result in the log or as a file in `/data`) |
 | `notify` | create notifications in Home Assistant |
 
@@ -349,6 +370,7 @@ If `trigger_token` is set, the add-on listens on `trigger_port` (default 8909):
 | Call | Effect |
 | ---- | ------ |
 | `POST /refresh` | starts a refresh (response 202, result via notification) |
+| `POST /ha-reauth` | checks the HA integration "Stellantis Vehicles" and renews its tokens (202, 409 while running); body `{"evcc": true}` also renews the evcc tokens first - the confirmation after `NOK:MAXNBTOOLS` |
 | `POST /probe` | diagnosis without credentials: follows the login chain in the browser and returns the page dump (body optional `{"wait_seconds": 60}`) |
 | `GET /status` | compact status (version, mode, vehicles, last runs) |
 | `GET /dump` | like `/status`, plus the actual evcc vehicle configurations and the planned PUT body (tokens as placeholders) |
@@ -371,8 +393,34 @@ POST /oauth-code   {"url": "...", "email": "...", "password": "..."}
 
 Enter `http://<HA-IP>:<trigger_port>/oauth-code` (e.g. `http://192.168.10.10:8909/oauth-code`) as **Login
 service URL** in the integration's remote-login step. No trigger token is needed (the
-integration cannot send one), so the endpoint only accepts private source addresses;
+integration cannot send it), only private source addresses are accepted;
 `oauth_service: false` disables it.
+
+### Automatic reauth of the integration (since 1.8.8)
+
+The integration renews its tokens itself and only needs a real login when its refresh
+token is rejected. With a long-lived access token of an HA admin user in `ha_token`
+(and optionally `ha_url`), the add-on:
+
+1. checks via the HA API that `stellantis_vehicles` is **installed, enabled and has a
+   loaded entry** (`ha_integration` in `/status`) - otherwise nothing is touched;
+2. counts `OAuth refresh token rejected` in the HA log and triggers on new lines, or
+   runs when you call `POST /ha-reauth`;
+3. drives the integration's reconfigure flow (`reconfigure: oauth` -> login service ->
+   code -> token exchange) and keeps the entry's `remote_commands` setting unchanged.
+
+The add-on only supplies the code/login; the integration exchanges it and stores the
+tokens. The SMS code and PIN are only needed for the OTP/remote-commands step.
+
+### NOK:MAXNBTOOLS (since 1.8.9)
+
+`NOK:MAXNBTOOLS` means the account reached the 20-device limit of the OTP provider. The
+slots can only be freed in the brand app (Profile/User > registered smartphones > trash,
+or the account reset) - there is no API for it. The add-on detects the message in the HA
+log and sends a notification with the steps, including the warning that the phone app is
+logged out afterwards. After you freed the slots, `POST /ha-reauth` with body
+`{"evcc": true}` renews the evcc tokens and then runs the integration reauth; one
+notification reports both. Remote commands (OTP) stay manual (SMS code + PIN).
 
 ## Security
 
@@ -387,7 +435,7 @@ protection is the `trigger_token` - whoever knows it can trigger a refresh, call
   the restart).
 
 `/status` and `/dump` mask the values of sensitive options (`account_password`,
-`evcc_admin_password`, `evcc_apikey`, `trigger_token`) as `***`; the key names stay
+`evcc_admin_password`, `evcc_apikey`, `trigger_token`, `ha_token`) as `***`; the key names stay
 visible so you can still see which option is set. Vehicle tokens are also only
 output masked.
 
