@@ -51,7 +51,7 @@ from patch_evcc_yaml import PatchError, patch_evcc_yaml  # noqa: E402
 LOG_PREFIX = "psa-token-refresh"
 # Seconds the login service waits for a running login before answering 409.
 OAUTH_LOCK_WAIT = 20.0
-VERSION_FALLBACK = "1.8.7"        # only used when the image carries no VERSION file
+VERSION_FALLBACK = "1.8.8"        # only used when the image carries no VERSION file
 
 
 def _read_version() -> str:
@@ -187,6 +187,13 @@ def load_options() -> dict:
         # with {url, email, password} returns {"code": ...}. Replaces the shared
         # Render.com worker. Only reachable from private source addresses.
         "oauth_service": True,
+        # Home Assistant integration "Stellantis Vehicles": long-lived admin token
+        # for the HA REST API, so the add-on can check that the integration is
+        # installed/enabled and drive its reconfigure flow when the refresh token
+        # was rejected (see HaIntegration). Empty = monitoring off.
+        "ha_url": "http://127.0.0.1:8123",
+        "ha_token": "",
+        "ha_reauth": True,
         "notify": True,
         "dry_run": False,
     }
@@ -634,6 +641,258 @@ class Supervisor:
             log(f"WARNING: notification failed ({status}: {text[:160]}){hint}")
 
 
+class HaIntegration:
+    """Home Assistant integration "Stellantis Vehicles" (andreadegiovine).
+
+    The integration renews its own OAuth tokens (refresh token, rotated and stored
+    in its config entry) and only needs a browser login when that refresh token is
+    rejected (invalid_grant -> reauth) or on the first setup. The add-on already
+    has the PSA credentials and the login service, so it can also drive that
+    reauth: Home Assistant's config flow API only starts flows with source USER,
+    or RECONFIGURE when an entry_id is passed - SOURCE_REAUTH is reserved for the
+    integration itself. The integration's reconfigure flow has an "oauth" branch
+    that runs exactly the reauth steps (login service -> code -> token exchange)
+    and updates + reloads the config entry (config_flow.py:549-583, 387-449,
+    531-542). The tokens never pass through this add-on.
+
+    Everything here needs a long-lived access token of a Home Assistant admin
+    (option `ha_token`).
+    """
+
+    DOMAIN = "stellantis_vehicles"
+    REAUTH_LOG_MARKER = "OAuth refresh token rejected"
+    # The integration gives the login service 300 s (make_http_request timeout).
+    FLOW_TIMEOUT = 260
+
+    def __init__(self, opts: dict, supervisor: "Supervisor | None" = None):
+        self.opts = opts
+        self.sup = supervisor
+
+    def token(self) -> str:
+        return str(self.opts.get("ha_token") or "").strip()
+
+    def base_url(self) -> str:
+        return str(self.opts.get("ha_url") or "http://127.0.0.1:8123").rstrip("/")
+
+    def configured(self) -> bool:
+        return bool(self.token())
+
+    def _api(self, method: str, path: str, body: dict | None = None,
+             timeout: int = 20) -> tuple[int, str]:
+        return http_request(
+            self.base_url() + path, method=method, body=body,
+            headers={"Authorization": f"Bearer {self.token()}"}, timeout=timeout,
+        )
+
+    # --- discovery --------------------------------------------------------
+
+    def entries(self) -> list[dict]:
+        """Config entries of the integration (raises for auth/API problems)."""
+        status, text = self._api("GET", "/api/config/config_entries/entry")
+        if status == 401:
+            raise RuntimeError("Home Assistant rejected ha_token (HTTP 401) - it needs "
+                               "to be a long-lived access token of an admin user")
+        if status == 403:
+            raise RuntimeError("ha_token is not an admin user (HTTP 403)")
+        if status != 200:
+            raise RuntimeError(f"Home Assistant config entries request failed "
+                               f"(HTTP {status}): {text[:200]}")
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError("Home Assistant config entries response is not JSON") from exc
+        if not isinstance(data, list):
+            raise RuntimeError("unexpected Home Assistant config entries response")
+        return [e for e in data if isinstance(e, dict) and e.get("domain") == self.DOMAIN]
+
+    def status(self) -> dict:
+        """Installed? Enabled? Loaded entry usable for a reconfigure flow?"""
+        base = {"configured": self.configured(), "url": self.base_url()}
+        if not self.configured():
+            return {**base, "installed": False, "enabled": False,
+                    "detail": "ha_token is not set"}
+        try:
+            entries = self.entries()
+        except Exception as exc:  # noqa: BLE001
+            return {**base, "installed": None, "enabled": None, "error": str(exc)}
+        infos = []
+        active = None
+        for entry in entries:
+            infos.append({
+                "entry_id": entry.get("entry_id"),
+                "title": entry.get("title"),
+                "state": entry.get("state"),
+                "disabled_by": entry.get("disabled_by"),
+                "reason": entry.get("reason"),
+            })
+            if (active is None and not entry.get("disabled_by")
+                    and entry.get("state") == "loaded"):
+                active = entry
+        enabled = [e for e in entries if not e.get("disabled_by")]
+        result = {**base, "installed": bool(entries), "enabled": bool(enabled),
+                  "entries": infos,
+                  "entry_id": active.get("entry_id") if active else None}
+        if not entries:
+            result["detail"] = ('integration "Stellantis Vehicles" (stellantis_vehicles) '
+                                "is not installed")
+        elif not enabled:
+            result["detail"] = "integration is installed but disabled"
+        elif active is None:
+            states = ", ".join(f"{i['title']}: {i['state']}" for i in infos)
+            result["detail"] = (f"no loaded config entry ({states}) - a reconfigure "
+                                "would abort with not_loaded")
+        return result
+
+    def login_service_url(self) -> str:
+        """This add-on's login service as reachable from Home Assistant core."""
+        if not self.opts.get("oauth_service", True):
+            return ""
+        host = ""
+        if self.sup is not None:
+            try:
+                info = self.sup.self_info() or {}
+                host = str(info.get("hostname") or "").strip()
+            except Exception:  # noqa: BLE001
+                host = ""
+        if not host:
+            return ""
+        port = int(self.opts.get("trigger_port") or 8909)
+        return f"http://{host}:{port}/oauth-code"
+
+    def remote_commands(self, entry_id: str) -> bool | None:
+        """Current `remote_commands` value of the entry (HA diagnostics endpoint)."""
+        status, text = self._api("GET", f"/api/diagnostics/config_entry/{entry_id}")
+        if status != 200:
+            return None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+
+        def find(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("remote_commands"), bool):
+                    return node["remote_commands"]
+                for value in node.values():
+                    found = find(value)
+                    if found is not None:
+                        return found
+            elif isinstance(node, list):
+                for value in node:
+                    found = find(value)
+                    if found is not None:
+                        return found
+            return None
+
+        return find(data)
+
+    def reauth_log_count(self) -> int | None:
+        """How often the HA core log says the integration's refresh token was rejected."""
+        status, text = self._api("GET", "/api/hassio/core/logs?lines=2000", timeout=30)
+        if status != 200:
+            return None
+        body = text
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                payload = data.get("data", data)
+                if isinstance(payload, str):
+                    body = payload
+                elif isinstance(payload, list):
+                    body = "\n".join(str(x) for x in payload)
+            elif isinstance(data, list):
+                body = "\n".join(str(x) for x in data)
+        except ValueError:
+            pass
+        return body.count(self.REAUTH_LOG_MARKER)
+
+    # --- reconfigure flow --------------------------------------------------
+
+    @staticmethod
+    def _flow_result(status: int, text: str) -> dict:
+        try:
+            data = json.loads(text or "{}")
+        except ValueError:
+            data = {"raw": text[:300]}
+        if status >= 400:
+            message = data.get("message") if isinstance(data, dict) else None
+            raise RuntimeError(
+                f"Home Assistant flow API HTTP {status}: {message or str(text)[:300]}"
+            )
+        if not isinstance(data, dict):
+            raise RuntimeError("Home Assistant flow API returned no JSON object")
+        return data
+
+    @staticmethod
+    def _describe_flow(result: dict) -> str:
+        kind = result.get("type")
+        if kind == "abort":
+            return f"abort ({result.get('reason')})"
+        if kind == "form":
+            return f"form step '{result.get('step_id')}'"
+        return str(kind or result)[:200]
+
+    def run_flow(self, entry_id: str) -> dict:
+        """Drive reconfigure -> oauth -> oauth_remote -> get_access_token -> final."""
+        current_remote = self.remote_commands(entry_id)
+        if current_remote is None:
+            raise RuntimeError(
+                "could not read 'remote_commands' for the entry from the HA diagnostics "
+                "API - not touching the flow (the form default False would disable "
+                "remote commands)"
+            )
+
+        status, text = self._api("POST", "/api/config/config_entries/flow",
+                                 {"handler": self.DOMAIN, "entry_id": entry_id})
+        result = self._flow_result(status, text)
+        if result.get("type") != "form" or result.get("step_id") != "reconfigure":
+            raise RuntimeError(f"unexpected flow start: {self._describe_flow(result)}")
+        flow_id = str(result.get("flow_id") or "")
+        if not flow_id:
+            raise RuntimeError("Home Assistant returned no flow_id")
+        log(f"HA integration: reconfigure flow {flow_id} started for entry {entry_id}")
+
+        def step(payload: dict, expect_step: str | None = None,
+                 timeout: int = 20, allow_abort: bool = False) -> dict:
+            status, text = self._api(
+                "POST", f"/api/config/config_entries/flow/{flow_id}",
+                payload, timeout=timeout,
+            )
+            result = self._flow_result(status, text)
+            if result.get("type") == "abort":
+                if allow_abort:
+                    return result
+                raise RuntimeError(f"flow aborted: {result.get('reason')}")
+            if result.get("type") != "form":
+                raise RuntimeError(f"unexpected flow result: {self._describe_flow(result)}")
+            if result.get("errors"):
+                raise RuntimeError(f"flow step '{result.get('step_id')}' reported errors: "
+                                   f"{result.get('errors')}")
+            if expect_step and result.get("step_id") != expect_step:
+                raise RuntimeError(f"unexpected flow step '{result.get('step_id')}' "
+                                   f"(expected '{expect_step}')")
+            return result
+
+        step({"reconfigure": "oauth"}, expect_step="oauth_mode")
+        step({"oauth_manual_mode": False}, expect_step="oauth_remote")
+
+        payload = {"email": str(self.opts.get("account_user") or ""),
+                   "password": str(self.opts.get("account_password") or "")}
+        login_url = self.login_service_url()
+        if login_url:
+            payload["oauth_code_url"] = login_url
+        log(f"HA integration: logging in via the login service "
+            f"({login_url or 'URL stored in the integration'}) - this takes 30-90 s ...")
+        step(payload, expect_step="get_access_token", timeout=self.FLOW_TIMEOUT)
+
+        result = step({"remote_commands": current_remote}, allow_abort=True)
+        if result.get("type") != "abort" or result.get("reason") != "reconfigure_successful":
+            raise RuntimeError(f"flow ended unexpectedly: {self._describe_flow(result)}")
+        log("HA integration: reconfigure flow finished - tokens renewed, config entry reloaded")
+        return {"ok": True, "flow_id": flow_id, "entry_id": entry_id,
+                "remote_commands": current_remote}
+
+
 class EvccControl:
     """Stops and starts evcc - depending on the operating mode (`evcc_control`).
 
@@ -1017,6 +1276,9 @@ class Refresher:
         # Serialises the login service: one browser at a time, and never in
         # parallel with a scheduled refresh (both drive the same helper).
         self.oauth_lock = threading.Lock()
+        # Serialises the token renewal of the HA integration "Stellantis Vehicles"
+        # (it runs through the same login service/browser as the refresh).
+        self.ha_lock = threading.Lock()
         self.last_mode: str | None = None
         self._api: EvccApi | None = None
         self.api_source = ""
@@ -1549,6 +1811,143 @@ class Refresher:
         log(f"login service: code received ({len(code)} characters)")
         return code
 
+    def ha_reauth(self, reason: str = "manual") -> dict:
+        """Renew the tokens of the HA integration "Stellantis Vehicles".
+
+        Checks first that the integration is installed, enabled and has a loaded
+        config entry - otherwise there is nothing to renew and no flow is started.
+        The flow itself runs through the integration's reconfigure branch, so the
+        integration exchanges the code and stores the tokens itself.
+        """
+        ha = HaIntegration(self.opts, self.sup)
+        if not ha.configured():
+            return {"ok": False, "skipped": True,
+                    "detail": "ha_token is not set - the HA integration is not monitored"}
+        if not self.ha_lock.acquire(blocking=False):
+            return {"ok": False, "busy": True,
+                    "detail": "HA integration reauth is already running"}
+        try:
+            status = ha.status()
+            if not status.get("installed"):
+                detail = status.get("detail") or status.get("error") or "not installed"
+                log(f"HA integration: skipped - {detail}")
+                return {"ok": False, "skipped": True, "detail": detail, "status": status}
+            if not status.get("enabled"):
+                detail = status.get("detail") or "disabled"
+                log(f"HA integration: skipped - {detail}")
+                return {"ok": False, "skipped": True, "detail": detail, "status": status}
+            entry_id = status.get("entry_id")
+            if not entry_id:
+                detail = status.get("detail") or "no loaded config entry"
+                log(f"HA integration: skipped - {detail}")
+                return {"ok": False, "skipped": True, "detail": detail, "status": status}
+            if self.opts.get("dry_run"):
+                log(f"DRY-RUN: would renew the tokens of the HA integration via the "
+                    f"reconfigure flow of entry {entry_id}")
+                return {"ok": True, "dry_run": True, "entry_id": entry_id}
+            log(f"HA integration: refresh token rejected ({reason}) - starting the "
+                f"reconfigure flow for entry {entry_id} ...")
+            result = ha.run_flow(entry_id)
+            state = load_state()
+            state["ha_reauth_ts"] = time.time()
+            state["ha_reauth_result"] = "ok"
+            state.pop("ha_reauth_error", None)
+            save_state(state)
+            self.sup.notify(
+                "Stellantis Vehicles: tokens renewed",
+                "The Home Assistant integration needed a new login. The add-on ran its "
+                "reconfigure flow via the local login service - no action needed.\n"
+                f"Version {VERSION}",
+            )
+            return {**result, "status": status}
+        except Exception as exc:  # noqa: BLE001
+            log(f"ERROR: HA integration reauth failed: {exc}")
+            state = load_state()
+            state["ha_reauth_ts"] = time.time()
+            state["ha_reauth_result"] = "failed"
+            state["ha_reauth_error"] = str(exc)
+            save_state(state)
+            self.sup.notify(
+                "Stellantis Vehicles: automatic reauth failed",
+                f"{exc}\n\nPlease run the reauth/reconfigure in Home Assistant manually.",
+            )
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self.ha_lock.release()
+
+    def maybe_reauth_ha(self) -> bool:
+        """React to a rejected refresh token of the HA integration.
+
+        The integration logs "OAuth refresh token rejected, starting the reauth
+        flow" whenever Stellantis answers invalid_grant. The HA core log is
+        counted (not timed) against the stored count, so an already handled line
+        does not trigger another login when the log tail is still the same. The
+        very first look only records the baseline.
+        """
+        if not self.opts.get("ha_reauth", True):
+            return False
+        ha = HaIntegration(self.opts, self.sup)
+        if not ha.configured():
+            return False
+        state = load_state()
+        now = time.time()
+        if now < float(state.get("ha_reauth_next_ts") or 0):
+            return False
+        status = ha.status()
+        if not status.get("installed"):
+            detail = status.get("detail") or status.get("error") or "not installed"
+            if state.get("ha_integration") != detail:
+                log(f"HA integration: {detail} - nothing to do")
+                state["ha_integration"] = detail
+                save_state(state)
+            return False
+        if not status.get("enabled") or not status.get("entry_id"):
+            detail = status.get("detail") or "disabled or not loaded"
+            if state.get("ha_integration") != detail:
+                log(f"HA integration: installed, but {detail} - not touched")
+                state["ha_integration"] = detail
+                save_state(state)
+            return False
+        if state.get("ha_integration") != "loaded":
+            log(f"HA integration: 'Stellantis Vehicles' is installed, enabled and loaded "
+                f"(entry {status.get('entry_id')})")
+            state["ha_integration"] = "loaded"
+            save_state(state)
+        count = ha.reauth_log_count()
+        if count is None:
+            if state.get("ha_log_readable") is not False:
+                log("HA integration: HA core log is not readable (needs /api/hassio/core/logs) - "
+                    "automatic reauth can only be triggered via POST /ha-reauth")
+                state["ha_log_readable"] = False
+                save_state(state)
+            return False
+        if state.get("ha_log_readable") is False:
+            state["ha_log_readable"] = True
+            save_state(state)
+        if "ha_reauth_log_count" not in state:
+            state["ha_reauth_log_count"] = count
+            save_state(state)
+            return False
+        seen = int(state.get("ha_reauth_log_count") or 0)
+        if count < seen:
+            state["ha_reauth_log_count"] = count      # log window scrolled
+            save_state(state)
+            return False
+        if count == seen:
+            return False
+        state["ha_reauth_log_count"] = count
+        save_state(state)
+        log(f"HA integration: Home Assistant log reports a rejected OAuth refresh token "
+            f"({count - seen} new line(s)) - renewing the tokens ...")
+        result = self.ha_reauth("HA log: OAuth refresh token rejected")
+        if not result.get("ok"):
+            state = load_state()
+            state["ha_reauth_next_ts"] = (
+                time.time() + max(1, int(self.opts.get("retry_backoff_minutes") or 30)) * 60
+            )
+            save_state(state)
+        return bool(result.get("ok"))
+
     def probe_login(self, wait_seconds: int = 45) -> dict:
         """Visits the login chain without credentials and returns the page dump."""
         cmd = shlex.split(self.opts["helper_cmd"]) + [
@@ -1613,6 +2012,15 @@ class Refresher:
                 if opts.get("trigger_token") else "disabled"
             ),
         }
+        try:
+            ha = HaIntegration(opts, self.sup)
+            result["ha_integration"] = ha.status() if ha.configured() else {
+                "configured": False,
+                "detail": "ha_token is not set - the HA integration 'Stellantis Vehicles' "
+                          "is not monitored",
+            }
+        except Exception as exc:  # noqa: BLE001
+            result["ha_integration"] = {"configured": False, "error": str(exc)}
         try:
             result["charging"] = is_charging(opts)[1]
         except Exception as exc:  # noqa: BLE001
@@ -1718,7 +2126,8 @@ def start_trigger_server(refresher: Refresher, opts: dict) -> ThreadingHTTPServe
                 self._send(200, refresher.diag(dump=True))
             else:
                 self._send(404, {"error": "unknown path",
-                                 "hint": "GET /status, GET /dump, POST /refresh, POST /probe, POST /oauth-code"})
+                                 "hint": "GET /status, GET /dump, POST /refresh, "
+                                         "POST /ha-reauth, POST /probe, POST /oauth-code"})
 
         def _oauth_code(self) -> None:
             """Login service for the HA integration - deliberately without trigger token.
@@ -1775,9 +2184,26 @@ def start_trigger_server(refresher: Refresher, opts: dict) -> ThreadingHTTPServe
                 except Exception as exc:  # noqa: BLE001
                     self._send(500, {"error": str(exc)})
                 return
+            if self.path.startswith("/ha-reauth"):
+                if refresher.ha_lock.locked():
+                    self._send(409, {"status": "busy",
+                                     "message": "HA integration reauth already running"})
+                    return
+                threading.Thread(target=refresher.ha_reauth,
+                                 args=("manual trigger (POST /ha-reauth)",),
+                                 daemon=True).start()
+                self._send(202, {
+                    "status": "accepted",
+                    "hint": "checks that the integration 'Stellantis Vehicles' is "
+                            "installed and enabled, then runs its reconfigure flow via "
+                            "the login service; the result arrives in the log and as a "
+                            "notification in Home Assistant",
+                })
+                return
             if not self.path.startswith("/refresh"):
                 self._send(404, {"error": "unknown path",
-                                 "hint": "POST /refresh | POST /probe | POST /oauth-code | GET /status | GET /dump"})
+                                 "hint": "POST /refresh | POST /ha-reauth | POST /probe | "
+                                         "POST /oauth-code | GET /status | GET /dump"})
                 return
             if refresher.lock.locked():
                 self._send(409, {"status": "busy", "message": "refresh already running"})
@@ -1810,7 +2236,8 @@ def start_trigger_server(refresher: Refresher, opts: dict) -> ThreadingHTTPServe
         return None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log(f"HTTP server active on port {opts['trigger_port']} "
-        "(POST /refresh, POST /probe, POST /oauth-code, GET /status, GET /dump)")
+        "(POST /refresh, POST /ha-reauth, POST /probe, POST /oauth-code, "
+        "GET /status, GET /dump)")
     return server
 
 
@@ -1883,6 +2310,9 @@ def main() -> int:
             elif not refresher.backoff_remaining()[0]:
                 log("status ok - no refresh needed (no token error, "
                     "proactive interval not reached yet)")
+            # independent of evcc: renew the tokens of the HA integration
+            # "Stellantis Vehicles" when its refresh token was rejected
+            refresher.maybe_reauth_ha()
         except Exception as exc:  # noqa: BLE001
             log(f"unexpected error in the loop: {exc}")
         time.sleep(interval)

@@ -1,3 +1,33 @@
+# 1.8.8 (2026-12-21)
+
+- **Automatic reauth for the Home Assistant integration "Stellantis Vehicles".**
+  The integration renews its own OAuth tokens (refresh token, rotated into its config
+  entry) and only needs a browser login when Stellantis answers `invalid_grant` or on
+  a first setup. That login is the login service this add-on already offers. New:
+  - the add-on checks via the Home Assistant REST API that the integration
+    `stellantis_vehicles` is **installed, enabled and has a loaded config entry**
+    before it touches anything (new `HaIntegration.status()`; visible as
+    `ha_integration` in `/status`, `--status` and `--dump`);
+  - when the HA core log reports `OAuth refresh token rejected` (new log lines only,
+    counted against the stored count) or on `POST /ha-reauth`, the add-on drives the
+    integration's **reconfigure flow** (`reconfigure: oauth` -> `oauth_mode` ->
+    `oauth_remote` -> `get_access_token` -> final). That branch runs exactly the
+    reauth steps; Home Assistant only lets the integration itself start a real reauth
+    flow (`SOURCE_REAUTH`), while `SOURCE_RECONFIGURE` is startable with `entry_id`;
+  - the browser login still runs in this add-on's helper (through `/oauth-code`), the
+    integration exchanges the code and stores the tokens itself - the tokens never
+    pass through the add-on;
+  - the entry's current `remote_commands` value is read from the diagnostics API and
+    sent back unchanged (the form would otherwise default to `False` and silently
+    disable remote commands); if it cannot be read, no flow is started;
+  - `dry_run` only logs what it would do.
+  New options: `ha_url` (default `http://127.0.0.1:8123`, host_network), `ha_token`
+  (long-lived access token of an HA admin user; empty = monitoring off) and
+  `ha_reauth` (default `true`). A new notification reports success/failure.
+- New endpoint `POST /ha-reauth` (trigger token) for a manual run; answers `202`
+  and `409` while one is already running. The result arrives in the log and as a
+  notification in Home Assistant.
+
 # 1.8.7 (2026-12-20)
 
 - **"no refresh needed" while evcc says "token expired".** The hourly check read the

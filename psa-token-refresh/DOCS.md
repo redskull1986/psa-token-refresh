@@ -68,6 +68,7 @@ If `trigger_token` is set, the add-on listens on `trigger_port` (default 8909):
 | Call | Effect |
 | ---- | ------ |
 | `POST /refresh` | starts a refresh (response 202, result via notification) |
+| `POST /ha-reauth` | checks the HA integration "Stellantis Vehicles" and renews its tokens via its reconfigure flow (response 202, 409 while running) |
 | `POST /probe` | diagnosis without credentials: follows the login chain in the browser and returns the page dump (body optional `{"wait_seconds": 60}`) |
 | `GET /status` | compact status (version, mode, vehicles, last runs) |
 | `GET /dump` | like `/status`, plus the actual evcc vehicle configurations and the planned PUT body (tokens as placeholders) |
@@ -105,6 +106,31 @@ explicit path is less ambiguous.
 - This only fixes the *code* step. The integration still renews its own tokens; if it
   reports `invalid_grant` it needs a reauth, which now runs against this add-on instead of
   Render.
+
+### Automatic reauth of the Home Assistant integration (since 1.8.8)
+
+The integration renews its tokens itself and only needs a login when its refresh token is
+rejected (`invalid_grant`). The add-on can also do that step for it - with the credentials
+already stored here:
+
+1. It asks the Home Assistant REST API for the config entries of `stellantis_vehicles` and
+   proceeds only when the integration is **installed, enabled and has a loaded entry**
+   (`ha_token` has to be a long-lived access token of an admin user, `ha_url` defaults to
+   `http://127.0.0.1:8123`). The status shows up as `ha_integration` in `GET /status`.
+2. It counts the lines `OAuth refresh token rejected` in the HA core log
+   (`/api/hassio/core/logs`); only new lines trigger a run. Alternatively `POST /ha-reauth`.
+3. It drives the integration's reconfigure flow through the HA flow API:
+   `reconfigure: oauth` -> `oauth_mode` (`oauth_manual_mode: false`) -> `oauth_remote`
+   (email, password, login service URL) -> `get_access_token` (with the entry's current
+   `remote_commands` value, unchanged) -> `reconfigure_successful`, which updates and
+   reloads the config entry.
+4. The login itself runs in this add-on's browser helper via `POST /oauth-code`; the
+   integration exchanges the code with its own client and stores the tokens. They never
+   pass through the add-on.
+
+The add-on only passes the code/login on; it never reads or writes the integration's
+tokens. Requirements: `oauth_service: true`, `account_user`/`account_password` set and the
+login service URL reachable from Home Assistant (the add-on fills it in automatically).
 
 ## FAQ: do I need the upstream helper?
 
@@ -169,6 +195,9 @@ answers on its port again. During this time Home Assistant answers there itself 
 | `browser_backend` | engine for the login: `auto` (default), `playwright` or `qt` (amd64 only) |
 | `trigger_token` | password for the HTTP interface, empty = `/refresh`, `/status`, `/dump` disabled |
 | `oauth_service` | `true` (default) = `POST /oauth-code` login service for the HA integration "Stellantis Vehicles", LAN only |
+| `ha_url` | Home Assistant URL for the integration reauth, default `http://127.0.0.1:8123` |
+| `ha_token` | long-lived access token of an HA admin user; enables checking/renewing the HA integration "Stellantis Vehicles" (empty = off) |
+| `ha_reauth` | `true` (default) = renew the HA integration's tokens automatically when HA logs `OAuth refresh token rejected` |
 | `dry_run` | do everything, but do not change evcc (result in the log or as a file in `/data`) |
 | `notify` | create notifications in Home Assistant |
 

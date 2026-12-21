@@ -11,7 +11,7 @@ for t in tests/test_config_yaml.py tests/test_patch_evcc_yaml.py \
          tests/test_browser_backends.py tests/test_playwright_redirect.py \
          tests/test_api_mode_evcc_stop.py tests/test_backoff.py \
          tests/test_verify_poll.py tests/test_oauth_service.py \
-         tests/test_discovery_announce.py; do
+         tests/test_ha_reauth.py tests/test_discovery_announce.py; do
     echo "=============================================================="
     echo "== $t"
     echo "=============================================================="
