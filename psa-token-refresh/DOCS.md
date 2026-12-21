@@ -68,7 +68,7 @@ If `trigger_token` is set, the add-on listens on `trigger_port` (default 8909):
 | Call | Effect |
 | ---- | ------ |
 | `POST /refresh` | starts a refresh (response 202, result via notification) |
-| `POST /ha-reauth` | checks the HA integration "Stellantis Vehicles" and renews its tokens via its reconfigure flow (response 202, 409 while running) |
+| `POST /ha-reauth` | checks the HA integration "Stellantis Vehicles" and renews its tokens via its reconfigure flow (response 202, 409 while running); body `{"evcc": true}` additionally renews the evcc tokens first (confirmation after `NOK:MAXNBTOOLS`) |
 | `POST /probe` | diagnosis without credentials: follows the login chain in the browser and returns the page dump (body optional `{"wait_seconds": 60}`) |
 | `GET /status` | compact status (version, mode, vehicles, last runs) |
 | `GET /dump` | like `/status`, plus the actual evcc vehicle configurations and the planned PUT body (tokens as placeholders) |
@@ -131,6 +131,20 @@ already stored here:
 The add-on only passes the code/login on; it never reads or writes the integration's
 tokens. Requirements: `oauth_service: true`, `account_user`/`account_password` set and the
 login service URL reachable from Home Assistant (the add-on fills it in automatically).
+
+### NOK:MAXNBTOOLS (inWebo device limit)
+
+`NOK:MAXNBTOOLS` means the account has used its 20 inWebo device slots (every OTP
+activation registers a device). The slots can only be freed **manually in the brand app**
+(Profile/User > registered smartphones > trash, or the account reset) - there is no API.
+The add-on therefore only helps around it:
+
+1. It counts `NOK:MAXNBTOOLS` in the HA core log and sends a persistent notification with
+   the steps and the warning that the phone app is logged out afterwards.
+2. After the user freed the slots, a `POST /ha-reauth` with body `{"evcc": true}` renews
+   the evcc tokens and then runs the integration's reconfigure flow; one notification
+   reports both results.
+3. Remote commands (OTP) stay manual: the activation needs the SMS code and the PIN.
 
 ## FAQ: do I need the upstream helper?
 

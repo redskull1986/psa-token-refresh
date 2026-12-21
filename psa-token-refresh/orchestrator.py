@@ -51,7 +51,7 @@ from patch_evcc_yaml import PatchError, patch_evcc_yaml  # noqa: E402
 LOG_PREFIX = "psa-token-refresh"
 # Seconds the login service waits for a running login before answering 409.
 OAUTH_LOCK_WAIT = 20.0
-VERSION_FALLBACK = "1.8.8"        # only used when the image carries no VERSION file
+VERSION_FALLBACK = "1.8.9"        # only used when the image carries no VERSION file
 
 
 def _read_version() -> str:
@@ -661,6 +661,7 @@ class HaIntegration:
 
     DOMAIN = "stellantis_vehicles"
     REAUTH_LOG_MARKER = "OAuth refresh token rejected"
+    MAXNBTOOLS_MARKER = "NOK:MAXNBTOOLS"
     # The integration gives the login service 300 s (make_http_request timeout).
     FLOW_TIMEOUT = 260
 
@@ -786,8 +787,8 @@ class HaIntegration:
 
         return find(data)
 
-    def reauth_log_count(self) -> int | None:
-        """How often the HA core log says the integration's refresh token was rejected."""
+    def log_count(self, marker: str) -> int | None:
+        """How often the HA core log contains `marker` (None = log not readable)."""
         status, text = self._api("GET", "/api/hassio/core/logs?lines=2000", timeout=30)
         if status != 200:
             return None
@@ -804,7 +805,15 @@ class HaIntegration:
                 body = "\n".join(str(x) for x in data)
         except ValueError:
             pass
-        return body.count(self.REAUTH_LOG_MARKER)
+        return body.count(marker)
+
+    def reauth_log_count(self) -> int | None:
+        """How often the HA core log says the integration's refresh token was rejected."""
+        return self.log_count(self.REAUTH_LOG_MARKER)
+
+    def maxnbtools_log_count(self) -> int | None:
+        """How often the HA core log reports the inWebo device limit NOK:MAXNBTOOLS."""
+        return self.log_count(self.MAXNBTOOLS_MARKER)
 
     # --- reconfigure flow --------------------------------------------------
 
@@ -1948,6 +1957,97 @@ class Refresher:
             save_state(state)
         return bool(result.get("ok"))
 
+    def maybe_notify_maxnbtools(self) -> bool:
+        """Tell the user when Stellantis reports the inWebo device limit (NOK:MAXNBTOOLS).
+
+        The 20 device slots can only be freed in the brand app (Profile > Registered
+        smartphones > trash, or an account reset) - there is no API for it. So this
+        only sends a notification with the steps and the confirmation call; the
+        reauths run afterwards on POST /ha-reauth {"evcc": true}.
+        """
+        if not self.opts.get("ha_reauth", True):
+            return False
+        ha = HaIntegration(self.opts, self.sup)
+        if not ha.configured():
+            return False
+        status = ha.status()
+        if not status.get("installed"):
+            return False
+        count = ha.maxnbtools_log_count()
+        if count is None:
+            return False
+        state = load_state()
+        if "maxnbtools_log_count" not in state:
+            state["maxnbtools_log_count"] = count      # baseline, no notification
+            save_state(state)
+            return False
+        seen = int(state.get("maxnbtools_log_count") or 0)
+        if count < seen:                                # log window scrolled
+            state["maxnbtools_log_count"] = count
+            save_state(state)
+            return False
+        if count == seen:
+            return False
+        state["maxnbtools_log_count"] = count
+        last = float(state.get("maxnbtools_notified_ts") or 0)
+        if time.time() - last < 6 * 3600:
+            save_state(state)
+            return False
+        state["maxnbtools_notified_ts"] = time.time()
+        save_state(state)
+        port = int(self.opts.get("trigger_port") or 8909)
+        host = ""
+        try:
+            host = str((self.sup.self_info() or {}).get("hostname") or "").strip()
+        except Exception:  # noqa: BLE001
+            host = ""
+        confirm_url = (f"http://{host}:{port}/ha-reauth" if host
+                       else f"http://<HA-IP>:{port}/ha-reauth")
+        log(f"HA integration: HA log reports NOK:MAXNBTOOLS ({count - seen} new line(s)) - "
+            "notifying the user (device limit can only be freed in the brand app)")
+        self.sup.notify(
+            "Stellantis: Geraete-Limit erreicht (NOK:MAXNBTOOLS)",
+            "Die Integration \"Stellantis Vehicles\" meldet NOK:MAXNBTOOLS: Das Konto hat "
+            "das Limit von 20 aktivierten Geraeten (OTP/inWebo) erreicht.\n\n"
+            "Geraete freigeben (nur manuell in der Marken-App moeglich):\n"
+            "1. Marken-App oeffnen (MyPeugeot/MyCitroen/MyDS/MyOpel).\n"
+            "2. Profil/Benutzer > \"Registrierte Smartphones\" > Muelleimer neben den "
+            "alten Geraeten. Alternativ \"Konto zuruecksetzen\" (Sicherheitscode-Reset "
+            "loescht alle registrierten Smartphones).\n"
+            "3. Achtung: Die Handy-App ist danach abgemeldet und muss in der App neu "
+            "registriert werden (SMS-Code + PIN).\n\n"
+            "Danach bestaetigen, damit evcc und die Integration automatisch neu einloggen:\n"
+            f"POST {confirm_url} mit Header X-Trigger-Token (wie beim "
+            "/refresh-Aufruf) und Body {\"evcc\": true}\n\n"
+            "Die Fernbefehle (OTP) danach bitte in der Integration unter "
+            "\"Neu konfigurieren\" mit SMS-Code und PIN einrichten - dafuer ist ein Code "
+            "auf das Handy noetig.",
+            notification_id="psa_maxnbtools",
+        )
+        return True
+
+    def reauth_after_maxnbtools(self, reason: str = "NOK:MAXNBTOOLS confirmed") -> dict:
+        """After the user freed device slots: renew evcc tokens, then the HA integration."""
+        log(f"{reason} - renewing evcc tokens and the HA integration tokens ...")
+        evcc_ok = self.run(reason)
+        ha_result = self.ha_reauth(reason)
+        ha_ok = bool(ha_result.get("ok"))
+        state = load_state()
+        state["maxnbtools_confirmed_ts"] = time.time()
+        state["maxnbtools_result"] = {"evcc": bool(evcc_ok), "ha_integration": ha_ok}
+        save_state(state)
+        self.sup.notify(
+            "Stellantis: Reauth nach NOK:MAXNBTOOLS",
+            f"evcc: {'OK - neue Tokens gespeichert' if evcc_ok else 'FEHLGESCHLAGEN (Log pruefen)'}\n"
+            f"Integration Stellantis Vehicles: "
+            f"{'OK - neu eingeloggt' if ha_ok else 'FEHLGESCHLAGEN: ' + str(ha_result.get('error') or ha_result.get('detail') or 'unbekannt')}\n\n"
+            "Fernbefehle (OTP): bitte in der Integration unter \"Neu konfigurieren\" mit "
+            "SMS-Code und PIN einrichten - der SMS-Code wird auf das Handy geschickt.",
+            notification_id="psa_maxnbtools_result",
+        )
+        return {"ok": bool(evcc_ok) and ha_ok, "evcc": bool(evcc_ok),
+                "ha_integration": ha_result}
+
     def probe_login(self, wait_seconds: int = 45) -> dict:
         """Visits the login chain without credentials and returns the page dump."""
         cmd = shlex.split(self.opts["helper_cmd"]) + [
@@ -2185,20 +2285,33 @@ def start_trigger_server(refresher: Refresher, opts: dict) -> ThreadingHTTPServe
                     self._send(500, {"error": str(exc)})
                 return
             if self.path.startswith("/ha-reauth"):
-                if refresher.ha_lock.locked():
+                length = int(self.headers.get("Content-Length") or 0)
+                body = {}
+                if length:
+                    try:
+                        body = json.loads(self.rfile.read(length) or b"{}")
+                    except Exception:  # noqa: BLE001
+                        body = {}
+                with_evcc = bool(body.get("evcc") or body.get("all"))
+                if refresher.ha_lock.locked() or (with_evcc and refresher.lock.locked()):
                     self._send(409, {"status": "busy",
                                      "message": "HA integration reauth already running"})
                     return
-                threading.Thread(target=refresher.ha_reauth,
-                                 args=("manual trigger (POST /ha-reauth)",),
-                                 daemon=True).start()
-                self._send(202, {
-                    "status": "accepted",
-                    "hint": "checks that the integration 'Stellantis Vehicles' is "
+                if with_evcc:
+                    reason = body.get("reason") or "NOK:MAXNBTOOLS confirmed"
+                    target = refresher.reauth_after_maxnbtools
+                    hint = ("renews the evcc tokens first, then runs the reconfigure "
+                            "flow of the integration 'Stellantis Vehicles' via the login "
+                            "service; the result arrives in the log and as a notification")
+                else:
+                    reason = body.get("reason") or "manual trigger (POST /ha-reauth)"
+                    target = refresher.ha_reauth
+                    hint = ("checks that the integration 'Stellantis Vehicles' is "
                             "installed and enabled, then runs its reconfigure flow via "
                             "the login service; the result arrives in the log and as a "
-                            "notification in Home Assistant",
-                })
+                            "notification in Home Assistant")
+                threading.Thread(target=target, args=(reason,), daemon=True).start()
+                self._send(202, {"status": "accepted", "evcc": with_evcc, "hint": hint})
                 return
             if not self.path.startswith("/refresh"):
                 self._send(404, {"error": "unknown path",
@@ -2313,6 +2426,8 @@ def main() -> int:
             # independent of evcc: renew the tokens of the HA integration
             # "Stellantis Vehicles" when its refresh token was rejected
             refresher.maybe_reauth_ha()
+            # and tell the user when the inWebo device limit is reached
+            refresher.maybe_notify_maxnbtools()
         except Exception as exc:  # noqa: BLE001
             log(f"unexpected error in the loop: {exc}")
         time.sleep(interval)

@@ -1,3 +1,22 @@
+# 1.8.9 (2026-12-21)
+
+- **NOK:MAXNBTOOLS: notify the user and reauth both clients on confirmation.**
+  `NOK:MAXNBTOOLS` is the inWebo device limit (20 activated tools). The slots can
+  only be freed manually in the brand app (Profile > registered smartphones > trash,
+  or an account reset) - there is no API for it in the integration or elsewhere.
+  - The add-on counts `NOK:MAXNBTOOLS` in the HA core log (baseline on first look,
+    only new lines, at most one notification per 6 hours) and sends a persistent
+    notification with the concrete steps (including the warning that the phone app
+    is logged out and must be registered again with SMS code + PIN).
+  - The notification names the confirmation call: `POST /ha-reauth` with
+    `X-Trigger-Token` and body `{"evcc": true}` (or `{"all": true}`). After that the
+    add-on renews the evcc tokens first and then runs the integration's reconfigure
+    flow (login service) - one result notification reports both.
+  - Remote commands (OTP) stay manual: their activation needs the SMS code and PIN,
+    which only the user has.
+  - `POST /ha-reauth` without body still only reauths the integration. New log
+    counting is shared (`HaIntegration.log_count(marker)`).
+
 # 1.8.8 (2026-12-21)
 
 - **Automatic reauth for the Home Assistant integration "Stellantis Vehicles".**

@@ -451,6 +451,64 @@ check("disabled -> no run", refresher.maybe_reauth_ha() is False)
 check("disabled -> no flow", STUB_HA.flow_creates == [])
 server.shutdown()
 
+print("== 11 NOK:MAXNBTOOLS notification")
+STUB_HA.reset()
+reset_state()
+STUB_HA.log_text = "Error during activation: NOK:MAXNBTOOLS\n"
+opts = make_opts()
+refresher, sup, server, port = start_addon(opts)
+check("first look sets baseline, no notification",
+      refresher.maybe_notify_maxnbtools() is False and sup.notifications == [],
+      str(sup.notifications))
+STUB_HA.log_text += "Error during activation: NOK:MAXNBTOOLS\n"
+check("new line notifies", refresher.maybe_notify_maxnbtools() is True)
+check("one notification", len(sup.notifications) == 1, str(sup.notifications))
+title, message = sup.notifications[0]
+check("title names the limit", "NOK:MAXNBTOOLS" in title, title)
+check("instructions include app steps",
+      "Registrierte Smartphones" in message and "Konto zuruecksetzen" in message
+      and "abgemeldet" in message, message)
+check("confirmation call documented",
+      f"http://192.168.10.10:{port}/ha-reauth" in message
+      and '{"evcc": true}' in message, message)
+check("no repeat on same count", refresher.maybe_notify_maxnbtools() is False
+      and len(sup.notifications) == 1)
+STUB_HA.log_text += "Error during activation: NOK:MAXNBTOOLS\n"
+check("second line within 6h is suppressed", refresher.maybe_notify_maxnbtools() is False
+      and len(sup.notifications) == 1)
+
+print("== 12 confirm POST /ha-reauth {\"evcc\": true}")
+STUB_HA.reset()
+reset_state()
+opts = make_opts()
+refresher, sup, server, port = start_addon(opts)
+calls = []
+def fake_run(reason, force_stop=True):
+    calls.append(reason)
+    return True
+refresher.run = fake_run
+base = f"http://127.0.0.1:{port}"
+status, body = post(base, "/ha-reauth", {"evcc": True}, token="trig")
+check("accepted 202 with evcc", status == 202 and body.get("evcc") is True,
+      f"{status} {body}")
+for _ in range(100):
+    if any("Reauth nach NOK:MAXNBTOOLS" in t for t, _ in sup.notifications):
+        break
+    time.sleep(0.1)
+check("evcc refresh was run first", len(calls) == 1, str(calls))
+check("integration flow ran too", len(STUB_HA.flow_creates) == 1,
+      str(STUB_HA.flow_creates))
+check("result notification reports both", any(
+    "Reauth nach NOK:MAXNBTOOLS" in t and "evcc: OK" in m
+    and "Integration Stellantis Vehicles: OK" in m
+    for t, m in sup.notifications), str(sup.notifications))
+check("result notification mentions manual OTP",
+      any("Fernbefehle (OTP)" in m for _, m in sup.notifications))
+state = orchestrator.load_state()
+check("result stored", state.get("maxnbtools_result") == {"evcc": True, "ha_integration": True},
+      str(state))
+server.shutdown()
+
 print()
 if FAILS:
     print(f"{len(FAILS)} check(s) failed: {', '.join(FAILS)}")

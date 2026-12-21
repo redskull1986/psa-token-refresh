@@ -1,4 +1,4 @@
-ARG BUILD_VERSION="1.8.8"
+ARG BUILD_VERSION="1.8.9"
 ARG BUILD_ARCH="amd64"
 
 FROM python:3.12-bookworm
