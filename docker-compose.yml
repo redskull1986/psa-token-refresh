@@ -1,0 +1,16 @@
+services:
+  psa-token-refresh:
+    image: psa-token-refresh:latest
+    build:
+      context: .
+      dockerfile: psa-token-refresh/Dockerfile
+      args:
+        BUILD_VERSION: "1.8.9"
+        BUILD_ARCH: amd64
+    container_name: psa-token-refresh
+    restart: unless-stopped
+    volumes:
+      - /opt/psa-token-refresh/options.json:/data/options.json:ro
+      - psa-token-data:/data
+    ports:
+      - "8909:8909"
