@@ -10,7 +10,10 @@ services:
     container_name: psa-token-refresh
     restart: unless-stopped
     volumes:
-      - /opt/psa-token-refresh/options.json:/data/options.json:ro
-      - psa-token-data:/data
+      - /etc/psa_options.json:/data/options.json:ro
+      - data:/data
     ports:
       - "8909:8909"
+
+volumes:
+  data:
